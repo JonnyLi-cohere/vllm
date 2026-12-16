@@ -612,8 +612,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         if not has_silero_vad() and request.build_vad_config().enabled:
             return self.create_error_response(
-                "VAD requires the silero-vad and onnxruntime packages. "
-                "Install them with `pip install vllm[audio]`."
+                "VAD requires the silero-vad package. "
+                "Install it with `pip install vllm[audio]`."
             )
 
         if (

@@ -558,10 +558,9 @@ def check_moonep_system_support() -> None:
 
 
 def has_silero_vad() -> bool:
-    """Whether the optional `silero_vad` and `onnxruntime` packages are
-    available."""
+    """Whether the optional `silero_vad` package is available."""
     # Spec check only: importing silero_vad calls torch.set_num_threads(1).
-    return _has_module_spec("silero_vad") and _has_module_spec("onnxruntime")
+    return _has_module_spec("silero_vad")
 
 
 def is_numba_available() -> bool:

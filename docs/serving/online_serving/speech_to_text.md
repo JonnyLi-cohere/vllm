@@ -197,14 +197,13 @@ text without running the model.
 VAD is off by default and is enabled per request; it works for both the Transcriptions
 and Translations APIs.
 
-VAD needs the `silero-vad` and `onnxruntime` packages, which are part of the audio extra
-(`onnxruntime` is skipped on ppc64le, s390x and riscv64, where it has no wheels):
+VAD needs the `silero-vad` package, which is part of the audio extra:
 
 ```bash
 pip install vllm[audio]
 ```
 
-Without them, requests with VAD enabled return a 400 error.
+Without it, requests with VAD enabled return a 400 error.
 
 VAD options are flattened multipart form fields with a `vad_config.` prefix:
 
@@ -270,8 +269,8 @@ vllm serve openai/whisper-large-v3-turbo --max-vad-workers 4
 ```
 
 In profiling, 4 workers gave the best throughput for long audio at high concurrency; for
-short clips, the default pool is enough. Each VAD worker holds its own ONNX Runtime session,
-and decoded audio waiting for a VAD worker is bounded by the worker counts.
+short clips, the default pool is enough. Each VAD worker holds its own TorchScript VAD
+instance, and decoded audio waiting for a VAD worker is bounded by the worker counts.
 
 ## Translations API
 

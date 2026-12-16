@@ -28,10 +28,9 @@ class VAD:
         if self._get_speech_timestamps is not None and self.model is not None:
             return
 
-        # The sequence model runs one ONNX call per block of frames
-        # instead of one per 32ms frame, so the GIL is released for
-        # almost all of the VAD compute.
-        self.model = silero_vad.load_silero_vad(sequence=True)
+        # The TorchScript sequence model runs the full clip inside a single
+        # scripted C++ call (releasing the GIL), avoiding onnxruntime.
+        self.model = silero_vad.load_silero_vad(onnx=False, sequence=True)
         self._get_speech_timestamps = silero_vad.get_speech_timestamps_sequence
 
     def ensure_loaded(self) -> None:
@@ -50,27 +49,29 @@ class VAD:
         if self._get_speech_timestamps is None or self.model is None:
             raise RuntimeError("VAD is not enabled.")
 
-        return self._get_speech_timestamps(
-            audio_data,
-            self.model,
-            sampling_rate=sample_rate,
-            threshold=vad_config.threshold,
-            neg_threshold=vad_config.neg_threshold,
-            min_speech_duration_ms=vad_config.min_speech_duration_ms,
-            max_speech_duration_s=vad_config.max_speech_duration_s,
-            min_silence_duration_ms=vad_config.min_silence_duration_ms,
-            speech_pad_ms=vad_config.speech_pad_ms,
-            min_silence_at_max_speech=vad_config.min_silence_at_max_speech_ms,
-            use_max_poss_sil_at_max_speech=(vad_config.use_max_poss_sil_at_max_speech),
-        )
+        with set_default_torch_num_threads(1):
+            return self._get_speech_timestamps(
+                audio_data,
+                self.model,
+                sampling_rate=sample_rate,
+                threshold=vad_config.threshold,
+                neg_threshold=vad_config.neg_threshold,
+                min_speech_duration_ms=vad_config.min_speech_duration_ms,
+                max_speech_duration_s=vad_config.max_speech_duration_s,
+                min_silence_duration_ms=vad_config.min_silence_duration_ms,
+                speech_pad_ms=vad_config.speech_pad_ms,
+                min_silence_at_max_speech=vad_config.min_silence_at_max_speech_ms,
+                use_max_poss_sil_at_max_speech=(
+                    vad_config.use_max_poss_sil_at_max_speech
+                ),
+            )
 
 
 class ThreadLocalVADProvider:
     """Create and cache one loaded `VAD` instance per worker thread.
 
-    Each worker thread gets its own ONNX Runtime session so concurrent
-    requests run VAD in parallel without sharing a session or serializing
-    behind a lock.
+    Each worker thread gets its own TorchScript sequence model instance so
+    concurrent requests run VAD in parallel without serializing behind a lock.
     """
 
     def __init__(self) -> None:
