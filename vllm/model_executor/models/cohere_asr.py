@@ -81,6 +81,12 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+from .cohere_asr_kernels import (
+    fused_conformer_conv_glu_dwconv_bn_silu,
+    fused_qkv_qk_norm_rope,
+    fused_scaled_add_rms_norm,
+    zero_padding_nhwc,
+)
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsMultiModal,
@@ -909,6 +915,8 @@ class MaskedConvSequential(nn.Sequential):
         x = x.unsqueeze(1)  # (batch, 1, time, features)
         if lengths_cpu is not None:
             return self._forward_host_lengths(x, lengths, lengths_cpu)
+        if x.is_cuda:
+            return self._forward_device_lengths_nhwc(x, lengths)
         current_lengths = lengths.clone().float()
         mask = self._create_mask(x, current_lengths.long())
 
@@ -968,6 +976,37 @@ class MaskedConvSequential(nn.Sequential):
                 )
         self._zero_padding(x, current_lengths)
         return x, self.output_lengths(lengths)
+
+    def _forward_device_lengths_nhwc(
+        self, x: torch.Tensor, lengths: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """CUDA-graph-safe channels-last forward using device-side lengths.
+
+        Matches `_forward_host_lengths` without host syncs: only layers that
+        mix time frames (`kernel_size[0] > 1`) zero padding via a Triton
+        kernel that skips valid frames, and 1x1 / single-channel convs run as
+        channels-last GEMMs.
+        """
+        x = x.contiguous(memory_format=torch.channels_last)
+        current_lengths = lengths.clone().float()
+        for layer in self:
+            if isinstance(layer, nn.Conv2d):
+                if layer.kernel_size[0] > 1:
+                    zero_padding_nhwc(x, current_lengths.long())
+                x = self._conv_channels_last(layer, x)
+            else:
+                x = layer(x)
+            if hasattr(layer, "stride") and layer.stride != (1, 1):
+                if hasattr(layer, "_left_padding"):
+                    padding = (layer._left_padding, layer._right_padding)
+                else:
+                    padding = layer.padding
+                current_lengths = self.calculate_conv_output_size(
+                    current_lengths, layer.kernel_size[0], layer.stride[0], padding
+                )
+        final_lengths = current_lengths.long()
+        zero_padding_nhwc(x, final_lengths)
+        return x, final_lengths
 
     @staticmethod
     def _conv_channels_last(layer: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
@@ -1474,6 +1513,9 @@ class ConformerConvolution(nn.Module):
             padding=0,
             bias=use_bias,
         )
+        self._fused_conv_cache: (
+            tuple[tuple[int, ...], torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
 
     def forward(
         self, x: torch.Tensor, pad_mask: torch.Tensor | None = None
@@ -1495,14 +1537,71 @@ class ConformerConvolution(nn.Module):
         x = x.transpose(1, 2)
         return x
 
+    def _get_fused_conv_params(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        bn = self.batch_norm
+        assert (
+            bn.weight is not None
+            and bn.bias is not None
+            and bn.running_mean is not None
+            and bn.running_var is not None
+        )
+        dw_weight = self.depthwise_conv.weight
+        key = (
+            dw_weight.data_ptr(),
+            dw_weight._version,
+            bn.weight.data_ptr(),
+            bn.weight._version,
+            bn.bias.data_ptr(),
+            bn.bias._version,
+            bn.running_mean.data_ptr(),
+            bn.running_mean._version,
+            bn.running_var.data_ptr(),
+            bn.running_var._version,
+        )
+        cache = self._fused_conv_cache
+        if cache is not None and cache[0] == key:
+            return cache[1], cache[2], cache[3]
+        dw_w = dw_weight.squeeze(1).contiguous()
+        bn_scale = (
+            bn.weight.float() / torch.sqrt(bn.running_var.float() + bn.eps)
+        ).contiguous()
+        bn_bias = (bn.bias.float() - bn.running_mean.float() * bn_scale).contiguous()
+        self._fused_conv_cache = (key, dw_w, bn_scale, bn_bias)
+        return dw_w, bn_scale, bn_bias
+
     def forward_packed(self, x: torch.Tensor, frames: "PackedFrames") -> torch.Tensor:
         """`x`: (n_valid, d_model) packed frames. Only the depthwise conv runs
         on the padded layout, with zeros at the padding."""
         x = F.linear(
             x, self.pointwise_conv1.weight.squeeze(-1), self.pointwise_conv1.bias
         )
-        x = nn.functional.glu(x, dim=-1)
         conv = self.depthwise_conv
+        if (
+            x.is_cuda
+            and not self.batch_norm.training
+            and conv._left_padding + conv._right_padding == conv.kernel_size[0] - 1
+        ):
+            dw_w, bn_scale, bn_bias = self._get_fused_conv_params()
+            is_packed = hasattr(frames, "index")
+            x = fused_conformer_conv_glu_dwconv_bn_silu(
+                x,
+                dw_w,
+                conv.bias,
+                bn_scale,
+                bn_bias,
+                batch=frames.batch,
+                max_time=frames.time,
+                left_pad=conv._left_padding,
+                is_packed=is_packed,
+                lengths=getattr(frames, "lengths", None) if not is_packed else None,
+                cu_seqlens=frames.cu_seqlens if is_packed else None,
+            )
+            return F.linear(
+                x, self.pointwise_conv2.weight.squeeze(-1), self.pointwise_conv2.bias
+            )
+        x = nn.functional.glu(x, dim=-1)
         # (batch, left + time + right, d) is (batch, d, 1, width) channels-last,
         # so the convolution reads and writes the packed-friendly layout as is.
         x = frames.unpack_padded(x, conv._left_padding, conv._right_padding)
@@ -2066,21 +2165,37 @@ class RoPEMultiHeadAttention(nn.Module):
         """`x`: (n_valid, n_feat) packed frames."""
         n_valid = x.shape[0]
         shape = (n_valid, self.h, self.d_k)
-        q, k, v = self.qkv_proj(x).view(n_valid, 3, self.h, self.d_k).unbind(1)
-        if self.q_norm is not None and self.k_norm is not None:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
-        else:
-            q, k = q.contiguous(), k.contiguous()
-        # Split-half (NeoX) rotation of q and k, in place.
-        ops.rotary_embedding(
-            frames.positions,
-            q,
-            k,
-            self.d_k,
-            frames.rope_cos_sin_cache(self.d_k, self.rope_theta, x.device, q.dtype),
-            True,
+        qkv = self.qkv_proj(x)
+        cos_sin = frames.rope_cos_sin_cache(
+            self.d_k, self.rope_theta, x.device, qkv.dtype
         )
+        if x.is_cuda:
+            q, k, v = fused_qkv_qk_norm_rope(
+                qkv,
+                frames.positions,
+                cos_sin,
+                self.h,
+                self.d_k,
+                q_weight=self.q_norm.weight if self.q_norm is not None else None,
+                k_weight=self.k_norm.weight if self.k_norm is not None else None,
+                eps=self.q_norm.eps if self.q_norm is not None else 1e-6,
+            )
+        else:
+            q, k, v = qkv.view(n_valid, 3, self.h, self.d_k).unbind(1)
+            if self.q_norm is not None and self.k_norm is not None:
+                q = self.q_norm(q)
+                k = self.k_norm(k)
+            else:
+                q, k = q.contiguous(), k.contiguous()
+            # Split-half (NeoX) rotation of q and k, in place.
+            ops.rotary_embedding(
+                frames.positions,
+                q,
+                k,
+                self.d_k,
+                cos_sin,
+                True,
+            )
 
         out = self.attn(
             q.view(1, *shape),
@@ -2110,6 +2225,7 @@ class MacaronConformerLayer(nn.Module):
         norm_eps = encoder_config["rms_norm_eps"]
 
         self.fc_factor = encoder_config["feed_forward_residual_scale"]
+        self.norm_eps = norm_eps
 
         self.norm_feed_forward1 = nn.RMSNorm(d_model, eps=norm_eps)
         self.feed_forward1 = SwiGLUFeedForward(
@@ -2154,6 +2270,36 @@ class MacaronConformerLayer(nn.Module):
 
         x = self.feed_forward2(self.norm_feed_forward2(residual))
         return residual + x * self.fc_factor
+
+    def forward_fused(
+        self,
+        normed: torch.Tensor,
+        residual: torch.Tensor,
+        frames: PackedFrames,
+        next_norm_weight: torch.Tensor | None,
+        next_norm_eps: float,
+    ) -> torch.Tensor:
+        """CUDA fused forward chaining each residual add into the next RMSNorm."""
+        x = self.feed_forward1(normed)
+        normed = fused_scaled_add_rms_norm(
+            residual, x, self.norm_self_att.weight, self.fc_factor, self.norm_eps
+        )
+
+        x = self.self_attn(normed, frames)
+        ops.fused_add_rms_norm(x, residual, self.norm_conv.weight, self.norm_eps)
+
+        x = self.conv.forward_packed(x, frames)
+        ops.fused_add_rms_norm(
+            x, residual, self.norm_feed_forward2.weight, self.norm_eps
+        )
+
+        x = self.feed_forward2(x)
+        if next_norm_weight is not None:
+            return fused_scaled_add_rms_norm(
+                residual, x, next_norm_weight, self.fc_factor, next_norm_eps
+            )
+        residual.add_(x, alpha=self.fc_factor)
+        return residual
 
 
 class ConformerEncoder(nn.Module):
@@ -2520,11 +2666,40 @@ class ConformerEncoder(nn.Module):
                 "pad_mask": pad_mask,
             }
 
-        for layer in self.layers:
-            audio_signal = layer(x=audio_signal, **layer_kwargs)
+        if self.arch_version == 2 and audio_signal.is_cuda and len(self.layers) > 0:
+            assert frames is not None
+            residual = audio_signal.contiguous()
+            first_layer = cast(MacaronConformerLayer, self.layers[0])
+            normed = torch.empty_like(residual)
+            ops.rms_norm(
+                normed,
+                residual,
+                first_layer.norm_feed_forward1.weight,
+                first_layer.norm_eps,
+            )
+            num_layers = len(self.layers)
+            for idx, layer in enumerate(self.layers):
+                macaron = cast(MacaronConformerLayer, layer)
+                if idx + 1 < num_layers:
+                    next_layer = cast(MacaronConformerLayer, self.layers[idx + 1])
+                    next_weight = next_layer.norm_feed_forward1.weight
+                    next_eps = next_layer.norm_eps
+                elif self.final_norm is not None:
+                    next_weight = self.final_norm.weight
+                    next_eps = self.final_norm.eps
+                else:
+                    next_weight = None
+                    next_eps = macaron.norm_eps
+                normed = macaron.forward_fused(
+                    normed, residual, frames, next_weight, next_eps
+                )
+            audio_signal = normed if self.final_norm is not None else residual
+        else:
+            for layer in self.layers:
+                audio_signal = layer(x=audio_signal, **layer_kwargs)
 
-        if self.final_norm is not None:
-            audio_signal = self.final_norm(audio_signal)
+            if self.final_norm is not None:
+                audio_signal = self.final_norm(audio_signal)
         if frames is not None and not packed_output:
             audio_signal = frames.unpack(audio_signal)
 
